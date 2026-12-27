@@ -1,0 +1,24 @@
+---
+description: 公司网站的部署流程与安全要求
+alwaysApply: true
+---
+
+# 部署公司网站
+
+只用 `scripts/deploy.py` 部署，步骤见 `scripts/DEPLOY.md`。不要使用 FileZilla、curl 或其他方式上传。
+
+1. 改动先提交到 Git，再运行 `python3 scripts/deploy.py plan`（只预览）。
+2. 用简单的中文告诉用户会新增、覆盖哪些文件，以及所有“注意”内容。
+3. 用户明确同意**这一份**计划后，才能运行 `apply 计划编号`。计划变了要重新确认；`rollback` 生成的计划也一样。
+4. `apply` 成功后，用浏览器截取改动页面的桌面和手机图给用户看。
+5. 失败时说明原因，并给出输出中的恢复命令，不要自行反复重试。
+
+`check`、`plan`、`verify` 不改动服务器，不需要先问用户。
+
+## 禁止
+
+- 读取、输出或索要密码；不要自己运行 `security find-generic-password`，也不要打开 FileZilla 的配置文件。
+- 代替用户运行 `setup`，或让用户在对话中发送密码。
+- 删除远程文件、修改服务器配置，或绕过脚本的检查。
+- 把服务器地址、用户名或 `~/.xddz-deploy/` 的内容提交到 Git。
+- 未经用户同意推送或合并到 `master`（会触发 GitHub Pages 发布）。

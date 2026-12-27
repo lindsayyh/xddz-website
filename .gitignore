@@ -7,6 +7,8 @@ __pycache__/
 # Deployment packages (upload separately, not versioned)
 website.zip
 *.zip
+/deploy/
+/website/
 
 # Local image backups — not used on the live site
 images/archive/
