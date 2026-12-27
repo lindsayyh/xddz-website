@@ -566,7 +566,7 @@ def upload_order(path):
     return rank, path == "index.html", path
 
 
-def build_plan(cfg, ftp, sources, extra):
+def build_plan(cfg, ftp, sources, extra, force=False):
     """sources: [(path, 本地绝对路径, 上次版本的 sha256 或 None)]"""
     listings, entries, same, warnings, new_dirs = {}, [], [], [], []
 
@@ -596,7 +596,7 @@ def build_plan(cfg, ftp, sources, extra):
         remote = ftp.read(target)
         if remote is None and name in (listed or []):
             raise DeployError("线上文件存在但读不出来，无法备份，已停止：%s" % target)
-        if remote == data:
+        if remote == data and not force:
             same.append(path)
             continue
         if remote is not None and known and sha256(remote) != known:
@@ -690,7 +690,7 @@ def cmd_plan(args):
     commit = None if args.files else head
     ftp = connect(cfg)
     try:
-        plan, same, warnings = build_plan(cfg, ftp, sources, {"kind": "deploy", "commit": commit})
+        plan, same, warnings = build_plan(cfg, ftp, sources, {"kind": "deploy", "commit": commit}, args.force)
     finally:
         close(ftp)
     if commit and not plan["files"]:
@@ -713,7 +713,7 @@ def cmd_rollback(args):
     ftp = connect(cfg)
     try:
         plan, same, warnings = build_plan(cfg, ftp, sources, {
-            "kind": "rollback", "commit": manifest["previous_commit"], "of": manifest["id"]})
+            "kind": "rollback", "commit": manifest["previous_commit"], "of": manifest["id"]}, args.force)
     finally:
         close(ftp)
     if added:
@@ -904,6 +904,7 @@ def main(argv=None):
     p = sub.add_parser("plan", help="预览（Dry Run），不上传")
     p.add_argument("files", nargs="*", help="只部署这些文件；省略则取上次部署以来的变化")
     p.add_argument("--since", help="改用指定提交作为起点")
+    p.add_argument("--force", action="store_true", help="内容相同也上传，用于试传演练")
     p.set_defaults(func=cmd_plan)
     p = sub.add_parser("apply", help="执行已确认的计划")
     p.add_argument("plan_id")
@@ -913,6 +914,7 @@ def main(argv=None):
     p.set_defaults(func=cmd_verify)
     p = sub.add_parser("rollback", help="生成恢复备份的计划，不直接上传")
     p.add_argument("backup_id")
+    p.add_argument("--force", action="store_true", help="内容相同也恢复，用于演练")
     p.set_defaults(func=cmd_rollback)
     args = parser.parse_args(argv)
 

@@ -396,6 +396,18 @@ class DeployTest(unittest.TestCase):
         self.assertIn("一起加入 plan", self.run_cli("plan", os.path.join(self.repo, "about.html"), code=2))
         self.run_cli("apply", self.plan())
 
+    def test_force_rehearsal_with_identical_file(self):
+        self.baseline()
+        about = os.path.join(self.repo, "about.html")
+        self.assertIn("没有需要上传的文件", self.run_cli("plan", about))
+        out = self.run_cli("apply", self.plan(about, "--force"))
+        backup = re.search(r"备份编号 (b-\S+)", out).group(1)
+        preview = self.run_cli("rollback", backup, "--force")
+        self.run_cli("apply", re.search(r"apply (p-\S+)", preview).group(1))
+        self.assertEqual(self.stored(), ["STOR", "STOR"])
+        self.assertEqual(self.online("about.html"), b"about v1")
+        self.assertIn("没有需要上传的文件", self.run_cli("plan"))  # 部署起点不变
+
     def test_case_conflict(self):
         os.rename(os.path.join(self.remote, "about.html"), os.path.join(self.remote, "About.html"))
         self.assertIn("大小写", self.run_cli("plan", os.path.join(self.repo, "about.html"), code=2))
