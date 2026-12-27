@@ -29,7 +29,7 @@ PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
 
 
 class FTPHandler(socketserver.BaseRequestHandler):
-    """最小 FTP 服务器。server.opts 控制编码、TLS 和故障。"""
+    """最小 FTPS 服务器。server.opts 控制编码和故障。"""
 
     def say(self, text):
         self.request.sendall((text + "\r\n").encode(self.server.opts["encoding"]))
@@ -41,9 +41,10 @@ class FTPHandler(socketserver.BaseRequestHandler):
     def data(self):
         conn, _ = self.pasv.accept()
         self.pasv.close()
-        if self.protected:
-            conn = self.server.tls.wrap_socket(conn, server_side=True)
-        return conn
+        if not self.protected:
+            self.server.plain.append("data")
+            return conn
+        return self.server.tls.wrap_socket(conn, server_side=True)
 
     def send_data(self, payload):
         self.say("150 ok")
@@ -70,18 +71,26 @@ class FTPHandler(socketserver.BaseRequestHandler):
             line, buffer = buffer.split(b"\r\n", 1)
             cmd, _, arg = line.decode(opts["encoding"]).partition(" ")
             self.server.log.append((cmd, arg))
+            if cmd in ("USER", "PASS") and not isinstance(self.request, ssl.SSLSocket):
+                self.server.plain.append(cmd)
             if cmd == "AUTH":
-                if not self.server.tls:
-                    self.say("502 no tls")
+                if opts.get("no_tls"):
+                    self.say("502 SSL/TLS authentication not allowed")
                     continue
                 self.say("234 ok")
+                if opts.get("bad_tls"):
+                    self.request.sendall(b"this is not TLS\r\n")
+                    self.request.close()
+                    return
                 self.request = self.server.tls.wrap_socket(self.request, server_side=True)
             elif cmd == "USER":
                 self.say("331 password")
             elif cmd == "PASS":
                 self.say("230 ok" if arg == PASSWORD else "530 bad password " + arg)
+            elif cmd == "PROT" and opts.get("no_prot"):
+                self.say("536 not supported")
             elif cmd in ("PBSZ", "PROT", "TYPE"):
-                self.protected = self.protected or cmd == "PROT"
+                self.protected = self.protected or (cmd, arg) == ("PROT", "P")
                 self.say("200 ok")
             elif cmd == "PWD":
                 self.say('257 "%s"' % self.cwd)
@@ -153,24 +162,25 @@ class QuietHTTP(http.server.SimpleHTTPRequestHandler):
 
 
 class DeployTest(unittest.TestCase):
-    encoding, tls = "utf-8", False
+    encoding, trusted = "utf-8", True  # trusted：测试证书是否在受信任根证书中
 
     @classmethod
     def setUpClass(cls):
-        cls.tls_context = None
-        if cls.tls:
-            cls.certs = tempfile.mkdtemp()
-            pem = os.path.join(cls.certs, "a.pem")
-            subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-                            "-subj", "/CN=test", "-keyout", pem + ".key", "-out", pem],
-                           check=True, stderr=subprocess.DEVNULL)
-            cls.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            cls.tls_context.load_cert_chain(pem, pem + ".key")
+        cls.certs = tempfile.mkdtemp()
+        cls.pem = os.path.join(cls.certs, "a.pem")
+        conf = os.path.join(cls.certs, "a.cnf")
+        with open(conf, "w") as f:
+            f.write("[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=localhost\n"
+                    "[v3]\nsubjectAltName=DNS:localhost\nbasicConstraints=CA:TRUE\n")
+        subprocess.run(["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                        "-config", conf, "-keyout", cls.pem + ".key", "-out", cls.pem],
+                       check=True, stderr=subprocess.DEVNULL)
+        cls.tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        cls.tls_context.load_cert_chain(cls.pem, cls.pem + ".key")
 
     @classmethod
     def tearDownClass(cls):
-        if cls.tls:
-            shutil.rmtree(cls.certs)
+        shutil.rmtree(cls.certs)
 
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp())
@@ -192,23 +202,26 @@ class DeployTest(unittest.TestCase):
             f.write("keep me")
 
         self.ftpd = self.serve(Server(("127.0.0.1", 0), FTPHandler))
-        self.ftpd.root, self.ftpd.log = self.ftproot, []
+        self.ftpd.root, self.ftpd.log, self.ftpd.plain = self.ftproot, [], []
         self.ftpd.opts, self.ftpd.tls = {"encoding": self.encoding}, self.tls_context
         web = self.serve(Server(("127.0.0.1", 0), functools.partial(QuietHTTP, directory=self.remote)))
         port = self.ftpd.server_address[1]
-        self.cfg = {"host": "127.0.0.1", "port": port, "user": "web", "remote_dir": "/wwwroot",
+        self.cfg = {"host": "localhost", "port": port, "user": "web", "remote_dir": "/wwwroot",
                     "encoding": self.encoding, "url": "http://127.0.0.1:%d" % web.server_address[1]}
-        self.cfg.update(deploy.probe("127.0.0.1", port))
         for name, value in (("REPO", self.repo), ("HOME", self.home), ("RETRY_WAIT", 0),
-                            ("load_password", lambda cfg: PASSWORD)):
+                            ("load_password", lambda cfg: PASSWORD),
+                            ("CA_FILE", self.pem if self.trusted else deploy.CA_FILE)):
             patcher = mock.patch.object(deploy, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.cfg.update(deploy.probe("localhost", port)[0])
+        self.assertEqual(self.cfg["verify"], "ca" if self.trusted else "pin")
         deploy.save_json(deploy.home_path("config.json"), self.cfg)
         self.output = ""
 
     def tearDown(self):
-        # 所有用例共同的安全要求：不泄露密码，不发送删除或改名命令。
+        # 所有用例共同的安全要求：全程加密，不泄露密码，不发送删除或改名命令。
+        self.assertEqual(self.ftpd.plain, [])
         self.assertNotIn(PASSWORD, self.output)
         for folder, _, names in os.walk(self.home):
             for name in names:
@@ -296,8 +309,8 @@ class DeployTest(unittest.TestCase):
             deploy.close(ftp)
 
     def test_setup(self):
-        answers = ["127.0.0.1", str(self.cfg["port"]), "web", self.cfg["url"],
-                   "yes" if self.tls else "同意", "1"]
+        answers = ["localhost", str(self.cfg["port"]), "web", self.cfg["url"]]
+        answers += ["1"] if self.trusted else ["yes", "1"]
         os.remove(deploy.home_path("config.json"))
         with mock.patch("builtins.input", side_effect=answers), \
                 mock.patch.object(deploy, "store_password"), \
@@ -305,7 +318,7 @@ class DeployTest(unittest.TestCase):
             self.run_cli("setup")
         saved = deploy.load_config()
         self.assertEqual((saved["remote_dir"], saved["encoding"]), ("/wwwroot", self.encoding))
-        self.assertEqual(saved["protocol"], "ftps" if self.tls else "ftp")
+        self.assertEqual((saved["protocol"], saved["verify"]), ("ftps", "ca" if self.trusted else "pin"))
 
     def test_stale_plan_and_reuse(self):
         self.baseline()
@@ -394,18 +407,41 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(self.online("about.html"), b"about v1")
 
 
-class GBKTest(DeployTest):
-    encoding = "gbk"
-
-
-class TLSTest(DeployTest):
-    tls = True
-
-    def test_changed_certificate_stops_before_login(self):
-        deploy.save_json(deploy.home_path("config.json"), dict(self.cfg, fingerprint="0" * 64))
+    def assert_stops_before_login(self, message, cfg=None):
+        if cfg:
+            deploy.save_json(deploy.home_path("config.json"), cfg)
         self.ftpd.log.clear()
-        self.assertIn("证书与首次确认的不一致", self.run_cli("check", code=2))
+        self.assertIn(message, self.run_cli("check", code=2))
         self.assertFalse({"USER", "PASS"} & {c for c, _ in self.ftpd.log})
+
+    def test_no_fallback_to_plain_ftp(self):
+        for fault, message in (("no_tls", "拒绝了加密连接，服务器返回 502"), ("bad_tls", "TLS 握手失败")):
+            self.ftpd.opts[fault] = True
+            self.assert_stops_before_login(message)
+            with self.assertRaisesRegex(deploy.DeployError, message):
+                deploy.probe("localhost", self.cfg["port"])
+            del self.ftpd.opts[fault]
+        self.assert_stops_before_login("不是经过证书验证的 FTPS", dict(self.cfg, protocol="ftp"))
+        self.assert_stops_before_login("不是经过证书验证的 FTPS", dict(self.cfg, verify="pin", fingerprint=None))
+
+    def test_data_channel_must_be_encrypted(self):
+        self.ftpd.opts["no_prot"] = True
+        self.assertIn("不支持加密文件传输", self.run_cli("check", code=2))
+        self.assertFalse({"NLST", "RETR", "STOR"} & {c for c, _ in self.ftpd.log})
+
+    def test_bad_certificate_stops_before_login(self):
+        if self.trusted:
+            self.assert_stops_before_login("证书验证失败", dict(self.cfg, host="127.0.0.1"))  # 主机名不符
+            with mock.patch.object(deploy, "CA_FILE", "/etc/ssl/cert.pem"):  # 不受信任的签发者
+                self.assert_stops_before_login("证书验证失败", self.cfg)
+        else:
+            self.assert_stops_before_login("证书与首次确认的不一致", dict(self.cfg, fingerprint="0" * 64))
+
+
+class PinnedGBKTest(DeployTest):
+    """GBK 文件名 + 自签名证书（比对指纹）。"""
+
+    encoding, trusted = "gbk", False
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 
 只依赖 Python 3.7+ 标准库，以及 macOS 自带的 security 和 curl。
 脚本没有删除远程文件的功能。密码只存放在 macOS Keychain。
+只使用 Explicit FTPS：登录和文件传输都加密，加密失败就停止，不会改用普通 FTP。
 """
 import argparse
 import datetime
@@ -27,6 +28,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.expanduser("~/.xddz-deploy")
 KEYCHAIN_SERVICE = "xddz-website-deploy"
 DEFAULT_URL = "http://www.xddzjs.com"
+CA_FILE = "/etc/ssl/cert.pem"  # macOS 自带的受信任根证书；python.org 版 Python 默认没有
 TIMEOUT = 30
 RETRY_WAIT = 2
 
@@ -193,19 +195,18 @@ def load_password(cfg):
     return proc.stdout.decode("utf-8").rstrip("\n")
 
 
-# ---------- FTP / FTPS ----------
+# ---------- FTPS ----------
 
-def tls_context(legacy):
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    # 老服务器多为自签名或过期证书，所以不走 CA 校验，改为比对 setup 时确认的证书指纹。
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+def tls_context(verify):
+    """verify="ca"：校验证书链和主机名；"pin"：由 Client.check_pin 比对已确认的证书指纹。"""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # 默认校验证书链和主机名
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.maximum_version = ssl.TLSVersion.TLSv1_2  # 数据连接需要复用会话
-    if legacy:
-        ctx.minimum_version = ssl.TLSVersion.TLSv1
-        ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+    if verify == "ca":
+        ctx.load_verify_locations(cafile=CA_FILE)
     else:
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
 
@@ -227,10 +228,15 @@ class Client(ftplib.FTP_TLS):
         return self.sock.getpeername()[0], ftplib.parse227(self.sendcmd("PASV"))[1]
 
     def ntransfercmd(self, cmd, rest=None):
+        if not (self._prot_p and isinstance(self.sock, ssl.SSLSocket)):
+            raise DeployError("连接没有加密，已拒绝传输。")
         conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
-        if self._prot_p:
-            conn = self.context.wrap_socket(conn, session=self.sock.session)
+        try:
+            conn = self.context.wrap_socket(conn, server_hostname=self.host, session=self.sock.session)
             self.check_pin(conn)
+        except BaseException:
+            conn.close()
+            raise
         return conn, size
 
     def wire(self, path):
@@ -252,11 +258,10 @@ class Client(ftplib.FTP_TLS):
                     chunks.append(chunk)
             else:
                 conn.sendall(data)
-            if isinstance(conn, ssl.SSLSocket):
-                try:
-                    conn.unwrap()
-                except OSError:
-                    pass  # 老服务器常不规范关闭 TLS；内容由回读比对保证
+            try:
+                conn.unwrap()
+            except OSError:
+                pass  # 老服务器常不规范关闭 TLS；内容由回读比对保证
         finally:
             conn.close()
         self.voidresp()
@@ -300,26 +305,49 @@ class Client(ftplib.FTP_TLS):
         self.transfer("STOR " + self.wire(path), data)
 
 
-def connect(cfg):
-    ftp = Client(context=tls_context(cfg.get("tls_legacy", False)), timeout=TIMEOUT)
-    ftp.name_encoding = cfg.get("encoding")
-    ftp.pin = cfg.get("fingerprint")
+def secure(host, port, verify, pin=None):
+    """建立加密的控制连接，尚未登录。任何失败都直接抛出错误，不会退回普通 FTP。"""
+    ftp = Client(context=tls_context(verify), timeout=TIMEOUT)
+    ftp.pin = pin
     try:
-        ftp.connect(cfg["host"], cfg["port"])
-        if cfg["protocol"] == "ftps":
+        ftp.connect(host, port)
+        try:
             ftp.auth()
-            ftp.check_pin(ftp.sock)
-        elif cfg["protocol"] != "ftp":
-            raise DeployError("不支持的协议：%s" % cfg["protocol"])
+        except ftplib.Error as exc:
+            raise DeployError("%s（%s）拒绝了加密连接，%s。已停止，未发送密码。"
+                              % (host, ftp.sock.getpeername()[0], describe(exc)))
+        except ssl.SSLCertVerificationError:
+            raise
+        except (OSError, EOFError) as exc:
+            raise DeployError("服务器同意加密，但 TLS 握手失败（%s）。已停止，未发送密码。" % describe(exc))
+        ftp.check_pin(ftp.sock)
+        return ftp
+    except BaseException:
+        ftp.close()
+        raise
+
+
+def connect(cfg):
+    verify, pin = cfg.get("verify"), cfg.get("fingerprint")
+    if cfg.get("protocol") != "ftps" or not (verify == "ca" or verify == "pin" and pin):
+        raise DeployError("配置不是经过证书验证的 FTPS，已停止。请重新运行 setup。")
+    try:
+        ftp = secure(cfg["host"], cfg["port"], verify, pin)
+    except ssl.SSLCertVerificationError as exc:
+        raise DeployError("服务器证书验证失败（%s）。已停止，未发送密码。" % exc.verify_message)
+    ftp.name_encoding = cfg.get("encoding")
+    try:
         password = load_password(cfg)
         try:
             ftp.login(cfg["user"].encode("utf-8").decode("latin-1"),
-                      password.encode("utf-8").decode("latin-1"), secure=False)
+                      password.encode("utf-8").decode("latin-1"))
         except ftplib.Error as exc:
             # 不转述服务器原文，避免其中带有登录信息。
             raise DeployError("登录失败（代码 %s）。请检查用户名和密码后重新运行 setup。" % str(exc)[:3])
-        if cfg["protocol"] == "ftps":
+        try:
             ftp.prot_p()
+        except ftplib.Error as exc:
+            raise DeployError("服务器不支持加密文件传输（PROT P），%s。已停止。" % describe(exc))
         return ftp
     except BaseException:
         ftp.close()
@@ -333,38 +361,24 @@ def close(ftp):
         ftp.close()
 
 
-def banner(host, port, timeout=8):
-    try:
-        with socket.create_connection((host, port), timeout=timeout) as s:
-            s.settimeout(timeout)
-            return s.recv(256)
-    except OSError:
-        return None
-
-
 def probe(host, port):
-    """探测协议，不发送用户名和密码。"""
-    first = banner(host, port)
-    if first is None:
-        raise DeployError("%s:%s 没有正常响应。请检查地址和端口；端口 990 请告诉 Agent。" % (host, port))
-    if first.startswith(b"SSH-"):
-        return {"protocol": "sftp"}
+    """测试加密连接并检查证书，不发送用户名和密码。不支持加密时抛出错误。"""
+    try:
+        with socket.create_connection((host, port), timeout=TIMEOUT) as s:
+            first = s.recv(256)
+    except OSError as exc:
+        raise DeployError("连不上 %s:%s（%s）。请检查地址和端口。" % (host, port, describe(exc)))
     if not first.startswith(b"220"):
-        raise DeployError("%s:%s 不是 FTP 或 SFTP 服务。请检查端口。" % (host, port))
-    for legacy in (False, True):
-        ftp = Client(context=tls_context(legacy), timeout=TIMEOUT)
-        try:
-            ftp.connect(host, port)
-            ftp.auth()
-            return {"protocol": "ftps", "tls_legacy": legacy, "tls_version": ftp.sock.version(),
-                    "fingerprint": sha256(ftp.sock.getpeercert(True))}
-        except ftplib.Error:
-            break  # 服务器明确拒绝 AUTH TLS
-        except (OSError, EOFError):
-            continue
-        finally:
-            ftp.close()
-    return {"protocol": "ftp"}
+        raise DeployError("%s:%s 不是 FTP 服务。请检查地址和端口。" % (host, port))
+    found, reason = {"protocol": "ftps", "verify": "ca"}, None
+    try:
+        ftp = secure(host, port, "ca")
+    except ssl.SSLCertVerificationError as exc:
+        found["verify"], reason = "pin", exc.verify_message
+        ftp = secure(host, port, "pin")  # 只为取得证书指纹，由用户确认后才会登录
+        found["fingerprint"] = sha256(ftp.sock.getpeercert(True))
+    close(ftp)
+    return found, reason
 
 
 def detect_encoding(ftp, remote_dir):
@@ -420,22 +434,15 @@ def cmd_setup(args):
     cfg = {"host": host, "port": int(port), "user": user,
            "url": ask("网站网址", old.get("url", DEFAULT_URL)).rstrip("/")}
 
-    print("\n正在检查服务器支持的连接方式（不发送密码）……")
-    found = probe(host, cfg["port"])
-    if found["protocol"] == "sftp":
-        raise DeployError("服务器使用 SFTP。请告诉 Agent“服务器是 SFTP”，由它补上这种连接方式。没有保存任何内容。")
-    if found["protocol"] == "ftps":
-        print("支持加密连接 FTPS（%s）。证书指纹 SHA-256：\n  %s" % (found["tls_version"], found["fingerprint"]))
-        if found["tls_legacy"]:
-            print("注意：服务器只支持旧版加密，仅对这台服务器放宽要求。")
-        if ask("以后只信任这个证书，输入 yes 继续").lower() != "yes":
-            raise DeployError("已取消，没有保存任何内容。")
+    print("\n正在测试加密连接并检查证书（不发送密码）……")
+    found, reason = probe(host, cfg["port"])
+    if found["verify"] == "ca":
+        print("加密连接正常，证书有效，且与服务器地址一致。")
     else:
-        print("服务器只支持普通 FTP，密码和文件会以明文在网络上传输。")
-        if (banner(host, 22) or b"").startswith(b"SSH-"):
-            print("服务器的 22 端口开着 SSH，可以向服务商询问是否能开通 SFTP。")
-        print("建议先询问服务商能否开通 FTPS 或 SFTP。")
-        if ask("如果仍接受明文传输，请输入“同意”") != "同意":
+        print("加密连接正常，但证书没有通过自动验证：%s" % reason)
+        print("证书指纹 SHA-256：\n  %s" % ":".join(re.findall("..", found["fingerprint"].upper())))
+        print("请与 FileZilla 证书窗口中的 SHA-256 指纹核对。完全一致才能信任；不确定就直接按回车退出。")
+        if ask("核对一致，以后只信任这个证书，请输入 yes").lower() != "yes":
             raise DeployError("已取消，没有保存任何内容。")
     cfg.update(found)
 

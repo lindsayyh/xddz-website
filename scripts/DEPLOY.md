@@ -44,5 +44,6 @@ python3 scripts/deploy.py apply 计划编号      # 同意后执行
 - 服务器配置、备份和记录在 `~/.xddz-deploy/`，不在 Git 中。
 - `deploy/`、`website/` 是以前手动上传用的副本，脚本不使用。
 - Agent 运行 `check`、`plan`、`apply`、`verify`、`rollback` 时需要在沙箱外执行，因为要访问网络、Keychain 和 `~/.xddz-deploy/`。
-- 目前支持 FTPS 和 FTP。如果 `setup` 提示服务器是 SFTP，需要先补上这种连接方式。
+- 只使用 Explicit FTPS（TLS 1.2），登录和文件传输都加密。加密失败就停止，不会改用普通 FTP。
+- 证书先按系统受信任根证书和主机名验证；通不过时，`setup` 会显示指纹，由网站负责人与 FileZilla 核对后才信任这一个证书。以后证书变了会停止，需核实后重新运行 `setup`。
 - 修改脚本后运行 `python3 scripts/test_deploy.py`，只在本机测试。

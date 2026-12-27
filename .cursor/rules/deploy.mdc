@@ -19,6 +19,7 @@ alwaysApply: true
 
 - 读取、输出或索要密码；不要自己运行 `security find-generic-password`，也不要打开 FileZilla 的配置文件。
 - 代替用户运行 `setup`，或让用户在对话中发送密码。
+- 改用普通 FTP，或关闭 TLS、证书验证。加密连接失败就停止并告诉用户。
 - 删除远程文件、修改服务器配置，或绕过脚本的检查。
 - 把服务器地址、用户名或 `~/.xddz-deploy/` 的内容提交到 Git。
 - 未经用户同意推送或合并到 `master`（会触发 GitHub Pages 发布）。
