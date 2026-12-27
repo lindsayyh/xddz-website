@@ -3,7 +3,8 @@
 
 只依赖 Python 3.7+ 标准库，以及 macOS 自带的 security 和 curl。
 脚本没有删除远程文件的功能。密码只存放在 macOS Keychain。
-只使用 Explicit FTPS：登录和文件传输都加密，加密失败就停止，不会改用普通 FTP。
+优先使用 Explicit FTPS，加密失败就停止，不会自动改用普通 FTP。
+只有服务器明确拒绝加密、且网站负责人在 setup 中同意后，才对那一台服务器使用普通 FTP。
 """
 import argparse
 import datetime
@@ -40,6 +41,10 @@ SITE_EXTS = IMAGE_EXTS | {".html", ".css", ".js", ".mp4", ".pdf"}
 
 class DeployError(Exception):
     """可以直接展示给用户的错误。"""
+
+
+class TLSRefused(DeployError):
+    """服务器明确拒绝 AUTH TLS（不包括握手失败、证书错误或断线）。"""
 
 
 # ---------- 本地工具 ----------
@@ -215,6 +220,7 @@ class Client(ftplib.FTP_TLS):
 
     encoding = "latin-1"
     pin = None
+    plain = False  # 仅在 setup 中同意使用普通 FTP 后为 True
     name_encoding = None
 
     def check_pin(self, sock):
@@ -228,6 +234,8 @@ class Client(ftplib.FTP_TLS):
         return self.sock.getpeername()[0], ftplib.parse227(self.sendcmd("PASV"))[1]
 
     def ntransfercmd(self, cmd, rest=None):
+        if self.plain:
+            return ftplib.FTP.ntransfercmd(self, cmd, rest)
         if not (self._prot_p and isinstance(self.sock, ssl.SSLSocket)):
             raise DeployError("连接没有加密，已拒绝传输。")
         conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
@@ -259,7 +267,8 @@ class Client(ftplib.FTP_TLS):
             else:
                 conn.sendall(data)
             try:
-                conn.unwrap()
+                if not self.plain:
+                    conn.unwrap()
             except OSError:
                 pass  # 老服务器常不规范关闭 TLS；内容由回读比对保证
         finally:
@@ -313,13 +322,13 @@ def secure(host, port, verify, pin=None):
         ftp.connect(host, port)
         try:
             ftp.auth()
-        except ftplib.Error as exc:
-            raise DeployError("%s（%s）拒绝了加密连接，%s。已停止，未发送密码。"
+        except ftplib.error_perm as exc:
+            raise TLSRefused("%s（%s）拒绝了加密连接，%s。已停止，未发送密码。"
                               % (host, ftp.sock.getpeername()[0], describe(exc)))
         except ssl.SSLCertVerificationError:
             raise
-        except (OSError, EOFError) as exc:
-            raise DeployError("服务器同意加密，但 TLS 握手失败（%s）。已停止，未发送密码。" % describe(exc))
+        except (OSError, EOFError, ftplib.Error) as exc:
+            raise DeployError("加密连接没有建立成功，TLS 握手失败（%s）。已停止，未发送密码。" % describe(exc))
         ftp.check_pin(ftp.sock)
         return ftp
     except BaseException:
@@ -327,25 +336,48 @@ def secure(host, port, verify, pin=None):
         raise
 
 
-def connect(cfg):
+def open_plain(host, port):
+    """普通 FTP 的控制连接，尚未登录。每次先确认服务器仍然不支持加密。"""
+    ftp = Client(timeout=TIMEOUT)
+    ftp.plain = True
+    try:
+        ftp.connect(host, port)
+        try:
+            ftp.voidcmd("AUTH TLS")
+        except ftplib.error_perm:
+            return ftp
+        raise DeployError("服务器现在支持加密了，已停止，未发送密码。请重新运行 setup 切换到加密连接。")
+    except BaseException:
+        ftp.close()
+        raise
+
+
+def open_control(cfg):
+    if cfg.get("protocol") == "ftp" and cfg.get("plain_ftp_host") == cfg["host"]:
+        return open_plain(cfg["host"], cfg["port"])
     verify, pin = cfg.get("verify"), cfg.get("fingerprint")
     if cfg.get("protocol") != "ftps" or not (verify == "ca" or verify == "pin" and pin):
-        raise DeployError("配置不是经过证书验证的 FTPS，已停止。请重新运行 setup。")
+        raise DeployError("配置既不是经过证书验证的 FTPS，也没有同意过对这台服务器使用普通 FTP，已停止。请重新运行 setup。")
     try:
-        ftp = secure(cfg["host"], cfg["port"], verify, pin)
+        return secure(cfg["host"], cfg["port"], verify, pin)
     except ssl.SSLCertVerificationError as exc:
         raise DeployError("服务器证书验证失败（%s）。已停止，未发送密码。" % exc.verify_message)
+
+
+def connect(cfg):
+    ftp = open_control(cfg)
     ftp.name_encoding = cfg.get("encoding")
     try:
         password = load_password(cfg)
         try:
             ftp.login(cfg["user"].encode("utf-8").decode("latin-1"),
-                      password.encode("utf-8").decode("latin-1"))
+                      password.encode("utf-8").decode("latin-1"), secure=not ftp.plain)
         except ftplib.Error as exc:
             # 不转述服务器原文，避免其中带有登录信息。
             raise DeployError("登录失败（代码 %s）。请检查用户名和密码后重新运行 setup。" % str(exc)[:3])
         try:
-            ftp.prot_p()
+            if not ftp.plain:
+                ftp.prot_p()
         except ftplib.Error as exc:
             raise DeployError("服务器不支持加密文件传输（PROT P），%s。已停止。" % describe(exc))
         return ftp
@@ -435,8 +467,17 @@ def cmd_setup(args):
            "url": ask("网站网址", old.get("url", DEFAULT_URL)).rstrip("/")}
 
     print("\n正在测试加密连接并检查证书（不发送密码）……")
-    found, reason = probe(host, cfg["port"])
-    if found["verify"] == "ca":
+    try:
+        found, reason = probe(host, cfg["port"])
+    except TLSRefused as exc:
+        print(exc)
+        print("这台服务器只能用普通 FTP：密码和文件在网络上不加密，与现在用 FileZilla 上传相同。")
+        if ask("如果同意对这台服务器使用普通 FTP，请输入“同意”") != "同意":
+            raise DeployError("已取消，没有保存任何内容。")
+        found, reason = {"protocol": "ftp", "plain_ftp_host": host}, None
+    if found["protocol"] == "ftp":
+        pass
+    elif found["verify"] == "ca":
         print("加密连接正常，证书有效，且与服务器地址一致。")
     else:
         print("加密连接正常，但证书没有通过自动验证：%s" % reason)

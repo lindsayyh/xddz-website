@@ -163,6 +163,7 @@ class QuietHTTP(http.server.SimpleHTTPRequestHandler):
 
 class DeployTest(unittest.TestCase):
     encoding, trusted = "utf-8", True  # trusted：测试证书是否在受信任根证书中
+    plain = False
 
     @classmethod
     def setUpClass(cls):
@@ -214,14 +215,19 @@ class DeployTest(unittest.TestCase):
             patcher = mock.patch.object(deploy, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.cfg.update(deploy.probe("localhost", port)[0])
-        self.assertEqual(self.cfg["verify"], "ca" if self.trusted else "pin")
+        if self.plain:
+            self.ftpd.opts["no_tls"] = True
+            self.cfg.update(protocol="ftp", plain_ftp_host="localhost")
+        else:
+            self.cfg.update(deploy.probe("localhost", port)[0])
+            self.assertEqual(self.cfg["verify"], "ca" if self.trusted else "pin")
         deploy.save_json(deploy.home_path("config.json"), self.cfg)
         self.output = ""
 
     def tearDown(self):
         # 所有用例共同的安全要求：全程加密，不泄露密码，不发送删除或改名命令。
-        self.assertEqual(self.ftpd.plain, [])
+        if not self.plain:
+            self.assertEqual(self.ftpd.plain, [])
         self.assertNotIn(PASSWORD, self.output)
         for folder, _, names in os.walk(self.home):
             for name in names:
@@ -310,7 +316,7 @@ class DeployTest(unittest.TestCase):
 
     def test_setup(self):
         answers = ["localhost", str(self.cfg["port"]), "web", self.cfg["url"]]
-        answers += ["1"] if self.trusted else ["yes", "1"]
+        answers += ["同意", "1"] if self.plain else ["1"] if self.trusted else ["yes", "1"]
         os.remove(deploy.home_path("config.json"))
         with mock.patch("builtins.input", side_effect=answers), \
                 mock.patch.object(deploy, "store_password"), \
@@ -318,7 +324,8 @@ class DeployTest(unittest.TestCase):
             self.run_cli("setup")
         saved = deploy.load_config()
         self.assertEqual((saved["remote_dir"], saved["encoding"]), ("/wwwroot", self.encoding))
-        self.assertEqual((saved["protocol"], saved["verify"]), ("ftps", "ca" if self.trusted else "pin"))
+        self.assertEqual((saved["protocol"], saved.get("verify")),
+                         ("ftp", None) if self.plain else ("ftps", "ca" if self.trusted else "pin"))
 
     def test_stale_plan_and_reuse(self):
         self.baseline()
@@ -421,8 +428,8 @@ class DeployTest(unittest.TestCase):
             with self.assertRaisesRegex(deploy.DeployError, message):
                 deploy.probe("localhost", self.cfg["port"])
             del self.ftpd.opts[fault]
-        self.assert_stops_before_login("不是经过证书验证的 FTPS", dict(self.cfg, protocol="ftp"))
-        self.assert_stops_before_login("不是经过证书验证的 FTPS", dict(self.cfg, verify="pin", fingerprint=None))
+        self.assert_stops_before_login("已停止。请重新运行 setup", dict(self.cfg, protocol="ftp"))
+        self.assert_stops_before_login("已停止。请重新运行 setup", dict(self.cfg, verify="pin", fingerprint=None))
 
     def test_data_channel_must_be_encrypted(self):
         self.ftpd.opts["no_prot"] = True
@@ -442,6 +449,31 @@ class PinnedGBKTest(DeployTest):
     """GBK 文件名 + 自签名证书（比对指纹）。"""
 
     encoding, trusted = "gbk", False
+
+
+class PlainTest(DeployTest):
+    """服务器不支持加密，且负责人已同意使用普通 FTP（GBK 文件名）。"""
+
+    encoding, plain = "gbk", True
+    test_no_fallback_to_plain_ftp = None
+    test_data_channel_must_be_encrypted = None
+    test_bad_certificate_stops_before_login = None
+
+    def test_consent_is_required_and_bound_to_host(self):
+        for cfg in (dict(self.cfg, plain_ftp_host=None), dict(self.cfg, plain_ftp_host="other.example")):
+            self.assert_stops_before_login("已停止。请重新运行 setup", cfg)
+        os.remove(deploy.home_path("config.json"))
+        answers = ["localhost", str(self.cfg["port"]), "web", self.cfg["url"], ""]
+        with mock.patch("builtins.input", side_effect=answers), \
+                mock.patch.object(deploy, "store_password") as store, \
+                mock.patch.object(deploy.sys, "stdin", mock.Mock(isatty=lambda: True)):
+            self.assertIn("已取消", self.run_cli("setup", code=2))
+        store.assert_not_called()
+        self.assertFalse(os.path.exists(deploy.home_path("config.json")))
+
+    def test_stops_when_server_gains_tls(self):
+        del self.ftpd.opts["no_tls"]
+        self.assert_stops_before_login("服务器现在支持加密了")
 
 
 if __name__ == "__main__":
