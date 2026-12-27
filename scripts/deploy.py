@@ -449,8 +449,23 @@ def find_site_dirs(ftp):
 # ---------- setup / check ----------
 
 def ask(prompt, default=None):
-    value = input("%s%s：" % (prompt, "（直接回车 = %s）" % default if default else "")).strip()
-    return value or default or ""
+    while True:
+        try:
+            value = input("%s%s：" % (prompt, "（直接回车 = %s）" % default if default else "")).strip()
+            return value or default or ""
+        except UnicodeDecodeError:  # 用退格键修改中文时，终端可能留下半个字符
+            print("没有识别出输入，请再输入一次。")
+
+
+def confirm(prompt):
+    """必须明确回答；没看懂就再问，不默认同意也不直接退出。"""
+    while True:
+        answer = ask(prompt + " 同意输入 y，取消输入 n").strip("\"'“”‘’。.， ").lower()
+        if answer in ("y", "yes", "同意", "是"):
+            return
+        if answer in ("n", "no", "不同意", "否", "取消"):
+            raise DeployError("您选择了取消，没有保存任何内容。")
+        print("没有识别出您的回答，请只输入一个字母 y 或 n，然后按回车。")
 
 
 def cmd_setup(args):
@@ -458,9 +473,9 @@ def cmd_setup(args):
         raise DeployError("setup 需要由您本人在终端中运行。")
     old = load_json(home_path("config.json"), {})
     print("请打开 FileZilla 的“站点管理器”，照着填写。随时可按 Ctrl+C 退出。\n")
-    host = re.sub(r"^\w+://", "", ask("服务器地址（主机）", old.get("host"))).strip("/")
+    host = re.sub(r"^\w+://", "", ask("服务器地址（主机）", args.host or old.get("host"))).strip("/")
     port = ask("端口", str(old.get("port", 21)))
-    user = ask("用户名", old.get("user"))
+    user = ask("用户名", args.user or old.get("user"))
     if not host or not user or not port.isdigit():
         raise DeployError("地址、端口或用户名没有填对，请重新运行 setup。")
     cfg = {"host": host, "port": int(port), "user": user,
@@ -472,8 +487,7 @@ def cmd_setup(args):
     except TLSRefused as exc:
         print(exc)
         print("这台服务器只能用普通 FTP：密码和文件在网络上不加密，与现在用 FileZilla 上传相同。")
-        if ask("如果同意对这台服务器使用普通 FTP，请输入“同意”") != "同意":
-            raise DeployError("已取消，没有保存任何内容。")
+        confirm("是否对这台服务器使用普通 FTP？")
         found, reason = {"protocol": "ftp", "plain_ftp_host": host}, None
     if found["protocol"] == "ftp":
         pass
@@ -482,9 +496,8 @@ def cmd_setup(args):
     else:
         print("加密连接正常，但证书没有通过自动验证：%s" % reason)
         print("证书指纹 SHA-256：\n  %s" % ":".join(re.findall("..", found["fingerprint"].upper())))
-        print("请与 FileZilla 证书窗口中的 SHA-256 指纹核对。完全一致才能信任；不确定就直接按回车退出。")
-        if ask("核对一致，以后只信任这个证书，请输入 yes").lower() != "yes":
-            raise DeployError("已取消，没有保存任何内容。")
+        print("请与 FileZilla 证书窗口中的 SHA-256 指纹核对。完全一致才能信任；不确定就取消。")
+        confirm("是否核对一致，以后只信任这个证书？")
     cfg.update(found)
 
     print("\n请输入密码（会提示输入两次，屏幕上不会显示任何字符，属正常现象）")
@@ -881,7 +894,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="公司网站部署脚本，说明见 scripts/DEPLOY.md")
     sub = parser.add_subparsers(dest="command")
     sub.required = True
-    sub.add_parser("setup", help="一次性配置（由本人在终端运行）").set_defaults(func=cmd_setup)
+    p = sub.add_parser("setup", help="一次性配置（由本人在终端运行）")
+    p.add_argument("--host", help="预填服务器地址")
+    p.add_argument("--user", help="预填用户名（不要在命令行中写密码）")
+    p.set_defaults(func=cmd_setup)
     p = sub.add_parser("check", help="只读测试连接")
     p.add_argument("--compare", action="store_true", help="逐个比对线上文件与当前提交")
     p.set_defaults(func=cmd_check)

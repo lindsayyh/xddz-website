@@ -316,7 +316,7 @@ class DeployTest(unittest.TestCase):
 
     def test_setup(self):
         answers = ["localhost", str(self.cfg["port"]), "web", self.cfg["url"]]
-        answers += ["同意", "1"] if self.plain else ["1"] if self.trusted else ["yes", "1"]
+        answers += ["", "什么", "“同意”。", "1"] if self.plain else ["1"] if self.trusted else ["y", "1"]
         os.remove(deploy.home_path("config.json"))
         with mock.patch("builtins.input", side_effect=answers), \
                 mock.patch.object(deploy, "store_password"), \
@@ -463,11 +463,11 @@ class PlainTest(DeployTest):
         for cfg in (dict(self.cfg, plain_ftp_host=None), dict(self.cfg, plain_ftp_host="other.example")):
             self.assert_stops_before_login("已停止。请重新运行 setup", cfg)
         os.remove(deploy.home_path("config.json"))
-        answers = ["localhost", str(self.cfg["port"]), "web", self.cfg["url"], ""]
+        answers = ["localhost", str(self.cfg["port"]), "web", self.cfg["url"], "", "n"]
         with mock.patch("builtins.input", side_effect=answers), \
                 mock.patch.object(deploy, "store_password") as store, \
                 mock.patch.object(deploy.sys, "stdin", mock.Mock(isatty=lambda: True)):
-            self.assertIn("已取消", self.run_cli("setup", code=2))
+            self.assertIn("您选择了取消", self.run_cli("setup", code=2))
         store.assert_not_called()
         self.assertFalse(os.path.exists(deploy.home_path("config.json")))
 
